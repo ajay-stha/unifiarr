@@ -84,6 +84,13 @@ test('server.mjs proxies only allow-listed qBittorrent calls, logs in server-sid
     assert.equal((await service('sonarr', '/calendar?start=2024-01-01')).status, 200);
     assert.equal((await service('sonarr', '/health')).status, 200);
     assert.equal((await service('sonarr', '/diskspace')).status, 200);
+    assert.equal((await service('sonarr', '/series/lookup?term=Severance')).status, 200);
+    assert.equal(calls.at(-1).path, '/api/v3/series/lookup?term=Severance');
+    assert.equal((await service('sonarr', '/rootfolder')).status, 200);
+    assert.equal((await service('sonarr', '/tag')).status, 200);
+    assert.equal((await service('sonarr', '/series', { method: 'POST', body: '{"tvdbId":123}' })).status, 200);
+    assert.equal(calls.at(-1).body, '{"tvdbId":123}');
+    assert.equal((await service('sonarr', '/series/import', { method: 'POST' })).status, 404, 'bulk importing is not opened up by direct adding');
     assert.equal((await service('constructor', '')).status, 404);
     assert.deepEqual(await (await service('jellyfin', '')).json(), { version: '10.10.7' });
     assert.equal(calls.findLast(call => call.path === '/System/Info').auth, 'MediaBrowser Token="k2"');
@@ -104,6 +111,10 @@ test('server.mjs proxies only allow-listed qBittorrent calls, logs in server-sid
     assert.deepEqual(await (await put('radarr', { url: `${upstreamUrl}/`, key })).json(), { version: '4.0.20' });
     assert.equal(calls.findLast(call => call.path === '/api/v3/system/status').key, key, 'connection tested before saving');
     assert.equal((await service('radarr', '/movie')).status, 200, 'saved service is live without a restart');
+    assert.equal((await service('radarr', '/movie/lookup?term=tmdb%3A603')).status, 200);
+    assert.equal((await service('radarr', '/rootfolder')).status, 200);
+    assert.equal((await service('radarr', '/movie', { method: 'POST', body: '{"tmdbId":603}' })).status, 200);
+    assert.equal(calls.at(-1).key, key, 'direct adding keeps API keys on the proxy');
     assert.equal((await put('sonarr', { url: `http://localhost:${fake.address().port}` })).status, 400, 'a new address needs the key again');
     assert.equal((await put('sonarr', { url: upstreamUrl })).status, 200, 'same address keeps the saved key');
     assert.equal(JSON.parse(await readFile(CONFIG, 'utf8')).sonarr.key, 'k1');
