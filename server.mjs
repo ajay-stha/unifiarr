@@ -24,8 +24,8 @@ const exact = names => [new RegExp(`^(?:${names.join('|')})$`)];
 const id = '[a-f0-9]{32}';
 // Only what the app uses. qBittorrent preferences/shutdown/auth, arr settings/backups and Jellyfin config/plugins are not reachable.
 const arr = {
-  GET: [/^system\/status$/, /^(health|diskspace)$/, /^(series|movie)(\/\d+)?$/, /^(episode|queue|history|release|qualityprofile|calendar)$/, /^wanted\/(missing|cutoff)$/],
-  POST: [/^release$/, /^command$/],
+  GET: [/^system\/status$/, /^(health|diskspace|rootfolder|tag)$/, /^(series|movie)(\/(\d+|lookup))?$/, /^(episode|queue|history|release|qualityprofile|calendar)$/, /^wanted\/(missing|cutoff)$/],
+  POST: [/^(release|series|movie)$/, /^command$/],
   PUT: [/^(series|movie)\/\d+$/, /^episode\/monitor$/],
   DELETE: [/^(series|movie|queue)\/\d+$/],
 };

@@ -193,6 +193,7 @@ h2 { font-size: 17px; font-weight: 800; letter-spacing: -.4px }
 .section-tabs { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft) }
 .section-tabs button { min-height: 26px; padding: 3px 8px; border-radius: 4px; color: var(--mute); font-size: 10px }
 .section-tabs button.selected { background: var(--panel); color: var(--ink); box-shadow: 0 1px 3px #0000000a }
+.arr-add-kind { width: fit-content; margin-bottom: 12px }
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 17px 13px }
 .sec:has(> .ready-grid) { container-type: inline-size }
 .poster-strip { display: grid; grid-auto-flow: column; grid-auto-columns: 140px; gap: 14px; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 8px }
