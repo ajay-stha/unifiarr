@@ -14,7 +14,10 @@ test('first run shows setup only; a configured service brings back just its page
   timeout: 90000,
 }, async () => {
   const key = 'a'.repeat(32), soon = new Date(Date.now() + 864e5).toISOString();
-  const series = { id: 1, title: 'Severance', year: 2022, monitored: true, qualityProfileId: 1, images: [], statistics: { episodeFileCount: 1, episodeCount: 2 }, seasons: [] };
+  const series = { id: 1, tvdbId: 371980, title: 'Severance', year: 2022, monitored: true, qualityProfileId: 1, images: [], statistics: { episodeFileCount: 1, episodeCount: 2 }, seasons: [] };
+  const newSeries = { tvdbId: 999, title: 'New Show', year: 2025, genres: ['Anime'], images: [], seasons: [{ seasonNumber: 0 }, { seasonNumber: 1 }] };
+  const directAdds = [], seriesList = [series], movieList = [];
+  let addFailed = false;
   const sid = 'b'.repeat(32), commands = [];
   // Jellyfin keeps reporting "playing" like a real server does until the player catches up.
   const jellyfin = { 'System/Info': { Version: '10.10.7' }, 'Library/VirtualFolders': [{ ItemId: 'c'.repeat(32), Name: 'Movies', CollectionType: 'movies' }],
@@ -47,7 +50,23 @@ test('first run shows setup only; a configured service brings back just its page
       return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(jellyfin[path]));
     }
     if (request.headers['x-api-key'] !== key) return response.writeHead(401).end();
-    const reply = { 'system/status': { version: '4.0.20' }, health: [{ type: 'warning', message: 'Indexer needs attention' }], diskspace: [{ path: '/movies', freeSpaceBytes: 5 * 1024 ** 3, totalSpaceBytes: 100 * 1024 ** 3 }], series: [series], qualityprofile: [{ id: 1, name: 'HD-1080p' }], calendar: [{ id: 7, seriesId: 1, seasonNumber: 2, episodeNumber: 5, title: 'Trojan’s Horse', airDateUtc: soon, hasFile: false, series }], history: { records: [] }, queue: { records: [] } }[path] ?? { totalRecords: 0, records: [] };
+    if (request.method === 'POST' && ['series', 'movie'].includes(path)) {
+      let text = '';
+      for await (const chunk of request) text += chunk;
+      if (!addFailed) {
+        addFailed = true;
+        return response.writeHead(400, { 'content-type': 'application/json' }).end('[{"errorMessage":"Root folder not writable"}]');
+      }
+      const body = JSON.parse(text);
+      directAdds.push({ path, body });
+      const title = { ...body, id: 10, path: `${body.rootFolderPath}/${body.title}` };
+      (path === 'series' ? seriesList : movieList).push(title);
+      return response.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify(title));
+    }
+    const reply = { 'system/status': { version: '4.0.20' }, health: [{ type: 'warning', message: 'Indexer needs attention' }], diskspace: [{ path: '/movies', freeSpaceBytes: 5 * 1024 ** 3, totalSpaceBytes: 100 * 1024 ** 3 }], series: seriesList, movie: movieList,
+      'series/lookup': [{ ...series, id: 0 }, newSeries], 'movie/lookup': [{ tmdbId: 603, title: 'The Matrix', year: 1999 }],
+      rootfolder: [{ path: '/media', accessible: true }, { path: '/second', accessible: true }, { path: '/offline', accessible: false }],
+      qualityprofile: [{ id: 1, name: 'HD-1080p' }, { id: 2, name: 'UHD' }, { id: 3, name: 'Anime 1080p' }], tag: [{ id: 4, label: 'kids' }, { id: 5, label: 'anime' }], calendar: [{ id: 7, seriesId: 1, seasonNumber: 2, episodeNumber: 5, title: 'Trojan’s Horse', airDateUtc: soon, hasFile: false, series }], history: { records: [] }, queue: { records: [] } }[path] ?? { totalRecords: 0, records: [] };
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
   }).listen(0, '127.0.0.1');
   await once(fake, 'listening');
@@ -111,6 +130,54 @@ test('first run shows setup only; a configured service brings back just its page
     await js('location.hash = "#downloads"');
     await ready('return location.hash === "#overview"');
 
+    await js('location.hash = "#manage"');
+    await ready('return !!document.querySelector("[data-action=arr-add-open][data-service=sonarr]")');
+    assert.equal(await js('return !!document.querySelector("[data-action=arr-add-open][data-service=radarr]")'), false, 'only configured services can add titles');
+    await js('document.querySelector("[data-action=arr-add-open]").click(); document.querySelector("#arr-lookup-form [name=term]").value = "New & Show"; document.querySelector("#arr-lookup-form").requestSubmit()');
+    await ready('return document.querySelectorAll(".arr-add-results .service-row").length === 2');
+    assert.equal(await js('return document.querySelector("[data-action=arr-add-select][data-index=\\"0\\"]").disabled'), true, 'lookup duplicates are disabled even when lookup has no local id');
+    await js('document.querySelector("[data-action=arr-add-select][data-index=\\"1\\"]").click()');
+    await request(`${session}/window/rect`, { width: 390, height: 844 });
+    assert.equal(await js('return document.querySelector("#modal").scrollWidth <= document.querySelector("#modal").clientWidth'), true, 'direct-add forms fit a phone viewport');
+    await shoot('direct-add-phone');
+    await request(`${session}/window/rect`, { width: 1440, height: 1100 });
+    assert.equal(await js('return [...document.querySelector("#arr-add-form").elements.folder.options].map(o => o.value).join()'), '/media,/second', 'inaccessible root folders are excluded');
+    assert.equal(await js('return document.querySelector("#arr-add-form").elements.search.checked'), false, 'adding does not automatically start a search');
+    assert.equal(await js('const f=document.querySelector("#arr-add-form"); return [f.elements.seriesType.value, f.elements.profile.value, [...f.querySelectorAll("[name=tag]:checked")].map(i => i.value).join()].join("|")'), 'anime|3|5', 'anime series default to anime type, profile and tag');
+    await js('const f=document.querySelector("#arr-add-form"); f.elements.monitor.value="none"; f.elements.monitor.dispatchEvent(new Event("change", { bubbles: true }))');
+    assert.equal(await js('return document.querySelector("#arr-add-form").elements.search.disabled'), true, 'search needs monitoring');
+    await js('const f=document.querySelector("#arr-add-form"); f.elements.monitor.value="future"; f.elements.monitor.dispatchEvent(new Event("change", { bubbles: true })); f.elements.profile.value="2"; f.elements.folder.value="/second"; f.querySelector("[name=tag][value=\\"4\\"]").checked=true; f.elements.search.checked=true; f.requestSubmit()');
+    await ready('return document.querySelector("#toast").textContent === "Root folder not writable" && !!document.querySelector("#arr-add-form button[type=submit]:not(:disabled)")');
+    assert.equal(directAdds.length, 0, 'a failed add stays open for retry');
+    await js('document.querySelector("#arr-add-form").requestSubmit()');
+    await ready('return document.querySelector("#toast").textContent === "Added New Show to Sonarr" && !document.querySelector("#modal[open]") && document.querySelectorAll(".arr-card").length === 2');
+    assert.equal(directAdds[0].path, 'series');
+    assert.deepEqual([directAdds[0].body.tvdbId, directAdds[0].body.qualityProfileId, directAdds[0].body.rootFolderPath, directAdds[0].body.seriesType], [999, 2, '/second', 'anime']);
+    assert.deepEqual([directAdds[0].body.tags, directAdds[0].body.addOptions.monitor], [[4, 5], 'future']);
+    assert.equal(directAdds[0].body.addOptions.searchForMissingEpisodes, true);
+    await js('document.querySelector("[data-action=arr-add-open]").click(); document.querySelector("#arr-lookup-form [name=term]").value = "New Show"; document.querySelector("#arr-lookup-form").requestSubmit()');
+    await ready('return document.querySelector("[data-action=arr-add-select][data-index=\\"1\\"]")?.disabled');
+    await js('document.querySelector("#modal [data-action=close]").click(); location.hash="#connections"');
+    await ready('return !!document.querySelector(".service-form[data-service=radarr]")');
+    await fill({ url: `http://127.0.0.1:${fake.address().port}`, key }, 'radarr');
+    await ready('return document.querySelector("#toast").textContent === "Connected to Radarr 4.0.20"');
+    await js('location.hash="#manage"');
+    await ready('return document.querySelectorAll("[data-action=arr-add-open]").length === 1 && document.querySelector("[data-action=arr-add-open]").dataset.service === ""');
+    await js('document.querySelector("[data-type=Movie]").click()');
+    assert.equal(await js('return document.querySelector("[data-action=arr-add-open]").textContent.trim() + document.querySelector("[data-action=arr-add-open]").dataset.service'), 'Add movieradarr', 'Movies tab adds movies');
+    await js('document.querySelector("[data-type=All]").click(); document.querySelector("[data-action=arr-add-open]").click(); document.querySelector("#arr-lookup-form [name=term]").value = "The Matrix"; document.querySelector("[data-action=arr-add-kind][data-service=radarr]").click()');
+    await ready('return document.querySelector("#arr-lookup-form").dataset.service === "radarr" && !!document.querySelector("[data-action=arr-add-select]")');
+    await js('document.querySelector("[data-action=arr-add-select]").click(); document.querySelector("[data-action=arr-add-back]").click()');
+    await ready('return document.querySelector("[data-action=arr-add-kind][data-service=radarr]")?.getAttribute("aria-pressed") === "true" && !!document.querySelector("[data-action=arr-add-select]")');
+    await js('document.querySelector("[data-action=arr-add-select]").click(); const f=document.querySelector("#arr-add-form"); f.elements.monitor.value="movieAndCollection"; f.requestSubmit()');
+    await ready('return document.querySelector("#toast").textContent === "Added The Matrix to Radarr" && !document.querySelector("#modal[open]")');
+    assert.equal(directAdds[1].path, 'movie');
+    assert.deepEqual([directAdds[1].body.tmdbId, directAdds[1].body.minimumAvailability, directAdds[1].body.addOptions.searchForMovie, directAdds[1].body.addOptions.monitor], [603, 'released', false, 'movieAndCollection']);
+    await js('location.hash="#connections"');
+    await ready('return !!document.querySelector("[data-action=service-remove][data-id=radarr]")');
+    await js('document.querySelector("[data-action=service-remove][data-id=radarr]").click(); document.querySelector("[data-action=service-remove-confirm]").click()');
+    await ready('return !document.querySelector("[data-action=service-remove][data-id=radarr]")');
+
     await request(`${session}/window/rect`, { width: 390, height: 844 });
     await js('location.hash = "#connections"');
     await ready('return document.querySelector("main h1")?.textContent === "Your services" && document.documentElement.scrollWidth <= innerWidth');
@@ -133,8 +200,8 @@ test('first run shows setup only; a configured service brings back just its page
     await js('card.querySelector(".playback-toggle").click()');
     await ready('return card.querySelector(".session-status").textContent === "Playing"');
     const before = await js('return card.querySelector(".session-clock").textContent');
-    await delay(2100);
-    assert.notEqual(await js('return card.querySelector(".session-clock").textContent'), before, 'the clock ticks every second');
+    // Polls reset the fake player to 01:00, so wait for a tick rather than sleeping a fixed time.
+    await ready(`return card.querySelector(".session-clock").textContent !== ${JSON.stringify(before)}`);
 
     await js('location.hash = "#connections"');
     await ready('return !!document.querySelector(".service-form[data-service=seerr]")');

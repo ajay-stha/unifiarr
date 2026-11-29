@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Add series and movies directly to Sonarr and Radarr from **Series & movies**
+  on web and Android, without a Seerr request. Seerr Discover and requests are
+  unchanged.
+- One add button: **Add series** on TV shows, **Add movie** on Movies, and
+  **Add title** on All with a Series/Movies toggle.
+- Search by title, `tvdb:ID` or `tmdb:ID`; titles already in your library are
+  shown but can't be added again.
+- Choose monitor option (same choices as Sonarr/Radarr), quality profile, root
+  folder, multiple tags and, for series, series type. Searching for downloads
+  after adding is off by default.
+- Anime series default to the Anime series type, an `anime` tag and an anime
+  quality profile when they exist.
+
 ## v1.0.0 - Public testing
 
 Initial testing release. Android version `1.0.0` (version code `4`).

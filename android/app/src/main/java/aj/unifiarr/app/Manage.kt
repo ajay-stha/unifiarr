@@ -3,13 +3,16 @@ package aj.unifiarr.app
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,6 +34,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.async
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -90,6 +95,16 @@ private fun mapRelease(r: JSONObject) = ArrRelease(
     r.optBoolean("approved"),
 )
 
+// Same choices and labels as Sonarr's and Radarr's own add screens.
+private val monitorOptions = mapOf(
+    "sonarr" to listOf("all" to "All episodes", "future" to "Future episodes", "missing" to "Missing episodes", "existing" to "Existing episodes", "recent" to "Recent episodes",
+        "pilot" to "Pilot episode", "firstSeason" to "First season", "lastSeason" to "Last season", "monitorSpecials" to "Monitor specials", "unmonitorSpecials" to "Unmonitor specials", "none" to "None"),
+    "radarr" to listOf("movieOnly" to "Movie only", "movieAndCollection" to "Movie and collection", "none" to "None"),
+)
+private fun ArrTitle.anime() = raw.optString("seriesType") == "anime" || raw.optJSONArray("genres").let { g -> g != null && (0 until g.length()).any { g.optString(it).equals("anime", true) } }
+
+private class AddOptions(val profiles: List<Pair<Int, String>>, val folders: List<String>, val tags: List<Pair<Int, String>>, val existing: List<ArrTitle>)
+
 private class Arr(val service: String) {
     val sonarr = service == "sonarr"
     val kind = if (sonarr) "series" else "movie"
@@ -102,6 +117,31 @@ private class Arr(val service: String) {
         mapTitle(service, t.await()).copy(episodes = episodes.await().objects().map(::mapEpisode).sortedWith(compareBy({ it.season }, { it.number })))
     }
     suspend fun profiles() = Api.arr(service, "qualityprofile").objects().map { it.optInt("id") to it.str("name") }
+    suspend fun rootFolders() = Api.arr(service, "rootfolder").objects().filter { it.optBoolean("accessible", true) && it.str("path").isNotBlank() }.map { it.str("path") }
+    suspend fun lookup(term: String) = Api.arr(service, "$kind/lookup?term=${URLEncoder.encode(term.trim(), "UTF-8")}").objects().map { mapTitle(service, it) }
+    suspend fun tags() = Api.arr(service, "tag").objects().map { it.optInt("id") to it.str("label") }
+    suspend fun add(title: ArrTitle, profile: Int, folder: String, monitor: String, tags: List<Int>, search: Boolean, seriesType: String) {
+        require(title.id == 0) { "This title is already in ${serviceNames[service]}." }
+        require(profile > 0 && folder.isNotBlank()) { "Choose a quality profile and root folder." }
+        require(title.raw.optInt(if (sonarr) "tvdbId" else "tmdbId") > 0) { "Select a title from the search results." }
+        require(!sonarr || seriesType in listOf("standard", "daily", "anime")) { "Choose a valid series type." }
+        require(monitorOptions.getValue(service).any { it.first == monitor }) { "Choose a valid monitor option." }
+        val monitored = monitor != "none"
+        val body = title.raw.copy().apply {
+            remove("id"); remove("path")
+            put("qualityProfileId", profile); put("rootFolderPath", folder); put("monitored", monitored); put("tags", JSONArray(tags))
+            // Sonarr applies addOptions.monitor to seasons and episodes itself.
+            if (sonarr) {
+                put("seriesType", seriesType); put("seasonFolder", true)
+                put("addOptions", JSONObject().put("monitor", monitor)
+                    .put("searchForMissingEpisodes", monitored && search).put("searchForCutoffUnmetEpisodes", false))
+            } else {
+                put("minimumAvailability", "released")
+                put("addOptions", JSONObject().put("monitor", monitor).put("searchForMovie", monitored && search))
+            }
+        }
+        Api.call(service, kind, "POST", body)
+    }
     suspend fun releases(target: Map<String, Any>) =
         Api.arr(service, "release?" + target.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value.toString(), "UTF-8")}" }).objects().map(::mapRelease).sortedByDescending { it.approved }
     suspend fun grab(release: ArrRelease) = Api.call(service, "release", "POST", mapOf("guid" to release.guid, "indexerId" to release.indexerId))
@@ -136,6 +176,7 @@ fun ManageScreen(app: AppState) {
     val scope = rememberCoroutineScope()
     var type by remember { mutableIntStateOf(0) } // All / Movies / TV shows
     var open by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var adding by remember { mutableStateOf<String?>(null) } // "" = let the sheet toggle Series/Movies
     var refreshing by remember { mutableStateOf(false) }
     val services = app.arrs
     val fetch: suspend () -> List<ArrTitle> = {
@@ -161,6 +202,11 @@ fun ManageScreen(app: AppState) {
                     PageHeading("Series & movies", "Everything Sonarr and Radarr are watching for.") {
                         if (Screen.Wanted.needs(app)) UButton("Wanted", { app.go(Screen.Wanted) }, icon = Icons.Rounded.Search, kind = ButtonKind.Ghost)
                     }
+                    val only = when (type) { 1 -> "radarr"; 2 -> "sonarr"; else -> services.singleOrNull() ?: "" }
+                    if (services.isNotEmpty() && (only.isEmpty() || only in services)) {
+                        UButton(when (only) { "sonarr" -> "Add series"; "radarr" -> "Add movie"; else -> "Add title" }, { adding = only }, Modifier.padding(bottom = 14.dp),
+                            icon = Icons.Rounded.Add, enabled = services.any { app.isLive(it) && (only.isEmpty() || it == only) })
+                    }
                     OfflineBanner(app, services)
                     Segmented(listOf("All", "Movies", "TV shows"), type, { type = it })
                     items?.let { Text("${it.size} titles · ${it.count { t -> t.monitored }} monitored", style = Type.small, color = C.mute, modifier = Modifier.padding(top = 10.dp)) }
@@ -168,12 +214,156 @@ fun ManageScreen(app: AppState) {
             }
             when {
                 items == null -> item(span = full) { Show(titles, "Loading titles…") {} }
-                items.isEmpty() -> item(span = full) { Empty(if (app.query.isBlank()) "Nothing here yet. Titles you add in Sonarr or Radarr show up here." else "No titles match “${app.query.trim()}”.", icon = Icons.Rounded.Movie) }
+                items.isEmpty() -> item(span = full) { Empty(if (app.query.isBlank()) "Add a movie or series to start your collection." else "No titles match “${app.query.trim()}”.", icon = Icons.Rounded.Movie) }
                 else -> items(items, key = { "${it.service}-${it.id}" }) { TitleCard(it) { open = it.service to it.id } }
             }
         }
     }
     open?.let { (service, id) -> TitleSheet(service, id, onDismiss = { open = null }, onChanged = { scope.launch { runCatching { titles.value = fetch() } } }) }
+    adding?.let { service -> AddTitleSheet(service.ifEmpty { services.firstOrNull(app::isLive) ?: services.first() }, if (service.isEmpty()) services.filter(app::isLive) else emptyList(), { adding = null }, { titles.reload() }) }
+}
+
+@Composable
+private fun AddTitleSheet(initial: String, choices: List<String>, onDismiss: () -> Unit, onAdded: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var service by remember { mutableStateOf(initial) }
+    val arr = remember(service) { Arr(service) }
+    val options = load(service) {
+        coroutineScope {
+            val profiles = async { arr.profiles() }
+            val folders = async { arr.rootFolders() }
+            val tags = async { arr.tags() }
+            val existing = async { arr.titles() }
+            AddOptions(profiles.await(), folders.await(), tags.await(), existing.await())
+        }
+    }
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<ArrTitle>?>(null) }
+    var selected by remember { mutableStateOf<ArrTitle?>(null) }
+    var searching by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    fun search(existing: List<ArrTitle>) {
+        val term = query.trim()
+        if (term.isEmpty()) return
+        val client = arr
+        job?.cancel()
+        searching = true; error = null; results = null
+        job = scope.launch {
+            try {
+                val key = if (client.sonarr) "tvdbId" else "tmdbId"
+                results = client.lookup(term).map { t ->
+                    val added = existing.firstOrNull { it.raw.optInt(key) > 0 && it.raw.optInt(key) == t.raw.optInt(key) }
+                    if (added == null) t else t.copy(id = added.id)
+                }
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Couldn't search." }
+            finally { searching = false }
+        }
+    }
+    // Switching Series/Movies keeps the typed title and searches again once the new options load.
+    LaunchedEffect(options.value) { options.value?.let { search(it.existing) } }
+    Sheet(onDismiss, scroll = false) {
+        LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            item {
+                Column {
+                    Text("Add ${if (arr.sonarr) "series" else "movie"} to ${serviceNames[service]}", style = Type.title)
+                    Text("Add directly, without a Seerr request. Discover and Seerr requests are still available.", style = Type.small, color = C.mute)
+                    Spacer(Modifier.height(14.dp))
+                    if (choices.size > 1 && selected == null) {
+                        Segmented(choices.map { if (it == "sonarr") "Series" else "Movies" }, choices.indexOf(service), {
+                            if (choices[it] != service) { job?.cancel(); results = null; error = null; service = choices[it] }
+                        })
+                        Spacer(Modifier.height(14.dp))
+                    }
+                    Show(options, "Loading add options…") { opts ->
+                        if (opts.profiles.isEmpty() || opts.folders.isEmpty()) {
+                            ErrorBox("Create a quality profile and an accessible root folder in ${serviceNames[service]} before adding titles.")
+                        } else if (selected == null) {
+                            Field("Search by title", query, { query = it }, placeholder = if (arr.sonarr) "Series title or tvdb:ID" else "Movie title or tmdb:ID")
+                            Spacer(Modifier.height(12.dp))
+                            UButton("Search", { search(opts.existing) }, icon = Icons.Rounded.Search, enabled = query.isNotBlank(), busy = searching)
+                        } else {
+                            AddTitleForm(selected!!, opts, { selected = null }, onDismiss, onAdded)
+                        }
+                    }
+                }
+            }
+            if (selected == null) {
+                if (searching) item { Loader("Searching ${serviceNames[service]}…") }
+                error?.let { item { ErrorBox(it) } }
+                if (results?.isEmpty() == true) item { Empty("No titles found. Try another search.") }
+                items(results.orEmpty()) { t ->
+                    Row(Modifier.fillMaxWidth().clip(RoundSmall).border(1.dp, C.line, RoundSmall)
+                        .clickable(enabled = t.id == 0) { selected = t }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Poster(t.image, Modifier.size(44.dp, 66.dp), fallback = if (t.sonarr) Icons.Rounded.Tv else Icons.Rounded.Movie)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(t.title, style = Type.subtitle)
+                            Text("${t.year}${if (t.id > 0) " · Already in ${serviceNames[t.service]}" else ""}", style = Type.small, color = C.mute)
+                        }
+                        Icon(if (t.id > 0) Icons.Rounded.Check else Icons.Rounded.Add, null, tint = C.mute)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddTitleForm(t: ArrTitle, opts: AddOptions, onBack: () -> Unit, onDismiss: () -> Unit, onAdded: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    // Anime series default to Sonarr's anime type plus any profile/tag named "anime".
+    val anime = remember(t) { t.sonarr && t.anime() }
+    val monitors = monitorOptions.getValue(t.service)
+    var monitor by remember(t) { mutableStateOf(monitors.first().first) }
+    var profile by remember(t) { mutableIntStateOf((opts.profiles.firstOrNull { anime && it.second.contains("anime", true) } ?: opts.profiles.first()).first) }
+    var folder by remember(t) { mutableStateOf(opts.folders.first()) }
+    val tags = remember(t) { mutableStateListOf<Int>().apply { if (anime) addAll(opts.tags.filter { it.second.equals("anime", true) }.map { it.first }) } }
+    var search by remember(t) { mutableStateOf(false) }
+    var seriesType by remember(t) { mutableStateOf(if (anime) "anime" else "standard") }
+    var busy by remember(t) { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Poster(t.image, Modifier.size(64.dp, 96.dp), fallback = if (t.sonarr) Icons.Rounded.Tv else Icons.Rounded.Movie)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) { Text(t.title, style = Type.title); Text("${t.year}${if (anime) " · Anime" else ""}", style = Type.small, color = C.mute) }
+    }
+    if (t.overview.isNotBlank()) { Spacer(Modifier.height(14.dp)); Text(t.overview, style = Type.body, color = C.mute) }
+    Spacer(Modifier.height(14.dp))
+    Select("Monitor", monitors, monitor, { monitor = it; if (it == "none") search = false })
+    Spacer(Modifier.height(14.dp))
+    Select("Quality profile", opts.profiles, profile, { profile = it })
+    Spacer(Modifier.height(14.dp))
+    Select("Root folder", opts.folders.map { it to it }, folder, { folder = it })
+    if (t.sonarr) {
+        Spacer(Modifier.height(14.dp))
+        Select("Series type", listOf("standard" to "Standard", "daily" to "Daily", "anime" to "Anime"), seriesType, { seriesType = it })
+    }
+    if (opts.tags.isNotEmpty()) {
+        Spacer(Modifier.height(14.dp))
+        Text("Tags", style = Type.small.copy(fontWeight = FontWeight.SemiBold))
+        Spacer(Modifier.height(6.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            opts.tags.forEach { (id, label) -> Chip(label, id in tags, { if (id in tags) tags.remove(id) else tags.add(id) }) }
+        }
+    }
+    Spacer(Modifier.height(14.dp))
+    if (monitor != "none") Toggle("Search for ${if (t.sonarr) "missing episodes" else "the movie"} after adding", search, { search = it })
+    Text("${if (t.sonarr) "Episodes are stored in season folders." else "Minimum availability: Released."} No download search starts unless you enable it.", style = Type.small, color = C.mute)
+    Spacer(Modifier.height(14.dp))
+    UButton("Add to ${serviceNames[t.service]}", {
+        busy = true
+        scope.launch {
+            try {
+                Arr(t.service).add(t, profile, folder, monitor, tags.toList(), search, seriesType)
+                Toasts.show("Added ${t.title} to ${serviceNames[t.service]}")
+                onAdded(); onDismiss()
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { Toasts.fail(e) }
+            finally { busy = false }
+        }
+    }, Modifier.fillMaxWidth(), icon = Icons.Rounded.Add, busy = busy)
+    Spacer(Modifier.height(8.dp))
+    UButton("Back to search", onBack, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost, enabled = !busy)
 }
 
 @Composable
