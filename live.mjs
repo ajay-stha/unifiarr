@@ -44,6 +44,13 @@ export function mapRecord(service, r) {
 
 export const mapRelease = r => ({ guid: r.guid, indexerId: r.indexerId, title: r.title, indexer: r.indexer, size: r.size, age: r.ageHours ?? r.age * 24, seeders: r.seeders, leechers: r.leechers, quality: r.quality?.quality?.name ?? '', protocol: r.protocol, rejections: reasons(r.rejections), approved: r.approved });
 
+// Same choices and labels as Sonarr's and Radarr's own add screens.
+export const MONITOR = {
+  sonarr: [['all', 'All episodes'], ['future', 'Future episodes'], ['missing', 'Missing episodes'], ['existing', 'Existing episodes'], ['recent', 'Recent episodes'], ['pilot', 'Pilot episode'], ['firstSeason', 'First season'], ['lastSeason', 'Last season'], ['monitorSpecials', 'Monitor specials'], ['unmonitorSpecials', 'Unmonitor specials'], ['none', 'None']],
+  radarr: [['movieOnly', 'Movie only'], ['movieAndCollection', 'Movie and collection'], ['none', 'None']],
+};
+export const isAnime = title => title.raw?.seriesType === 'anime' || (title.raw?.genres ?? []).some(genre => /^anime$/i.test(genre));
+
 export function arrClient(service) {
   const sonarr = service === 'sonarr', kind = sonarr ? 'series' : 'movie', include = sonarr ? 'includeSeries=true&includeEpisode=true' : 'includeMovie=true';
   const command = (name, args = {}) => api(service, 'command', { method: 'POST', body: { name, ...args } });
@@ -66,6 +73,24 @@ export function arrClient(service) {
         return { ...mapRecord(service, r), hasFile: !!r.hasFile, ...(!sonarr && { date: [r.inCinemas, r.digitalRelease, r.physicalRelease][index], detail: ['In cinemas', 'Digital release', 'Physical release'][index] }) };
       }),
     profiles: async () => (await api(service, 'qualityprofile')).map(p => ({ id: p.id, name: p.name })),
+    rootFolders: async () => (await api(service, 'rootfolder')).filter(folder => folder.accessible !== false && folder.path),
+    lookup: async term => (await api(service, `${kind}/lookup?${new URLSearchParams({ term: term.trim() })}`)).map(t => mapTitle(service, t)),
+    tags: async () => (await api(service, 'tag')).map(t => ({ id: t.id, label: t.label })),
+    add(title, { profileId, rootFolder, monitor = sonarr ? 'all' : 'movieOnly', tags = [], search, seriesType = 'standard' }) {
+      if (title.id > 0) throw new Error(`This title is already in ${service === 'sonarr' ? 'Sonarr' : 'Radarr'}.`);
+      if (!Number.isInteger(profileId) || profileId <= 0 || !rootFolder?.trim()) throw new Error('Choose a quality profile and root folder.');
+      if (!(title.raw[sonarr ? 'tvdbId' : 'tmdbId'] > 0)) throw new Error('Select a title from the search results.');
+      if (sonarr && !['standard', 'daily', 'anime'].includes(seriesType)) throw new Error('Choose a valid series type.');
+      if (!MONITOR[service].some(([value]) => value === monitor)) throw new Error('Choose a valid monitor option.');
+      if (!Array.isArray(tags) || !tags.every(tag => Number.isInteger(tag) && tag > 0)) throw new Error('Choose valid tags.');
+      const { id, path, ...raw } = title.raw, monitored = monitor !== 'none';
+      // Sonarr applies addOptions.monitor to seasons and episodes itself.
+      const body = { ...raw, qualityProfileId: profileId, rootFolderPath: rootFolder, monitored, tags,
+        ...(sonarr ? { seriesType, seasonFolder: true, addOptions: { monitor, searchForMissingEpisodes: monitored && search, searchForCutoffUnmetEpisodes: false } }
+          : { minimumAvailability: 'released', addOptions: { monitor, searchForMovie: monitored && search } }),
+      };
+      return api(service, kind, { method: 'POST', body });
+    },
     releases: async target => (await api(service, `release?${new URLSearchParams(target)}`)).map(mapRelease).sort((a, b) => b.approved - a.approved),
     grab: release => api(service, 'release', { method: 'POST', body: { guid: release.guid, indexerId: release.indexerId } }),
     search: target => target.episodeIds ? command('EpisodeSearch', target) : target.seasonNumber !== undefined ? command('SeasonSearch', target) : sonarr ? command('SeriesSearch', target) : command('MoviesSearch', target),

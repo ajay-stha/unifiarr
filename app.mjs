@@ -1,6 +1,6 @@
 import { services, filePriorities, addTorrents, parseMagnet, parseTorrent, torrentSettings, filterMedia, indexTitles, matchTitle } from './model.mjs';
 import * as qbit from './qbit.mjs';
-import { api, connect, arrClient, jellyfinClient, seerrClient } from './live.mjs';
+import { api, connect, arrClient, jellyfinClient, seerrClient, MONITOR, isAnime } from './live.mjs';
 
 // Icons: Lucide v1.74.0 (https://lucide.dev), ISC License, Copyright (c) Lucide Contributors.
 const icons = {
@@ -471,9 +471,73 @@ const serviceTag = id => `<span class="service-tag">${serviceIcon(services.find(
 
 function renderManage() {
   const items = data.titles?.filter(item => isType(item) && item.title.toLowerCase().includes(query.toLowerCase()));
-  return pageHeading('Series & movies', 'Everything Sonarr and Radarr are watching for.', button('Wanted', 'go-wanted', '', '', 'wanted')) + banner(['sonarr', 'radarr']) +
+  const services = arrs(), only = type === 'Series' ? 'sonarr' : type === 'Movie' ? 'radarr' : services.length === 1 ? services[0] : '';
+  const add = !services.length || (only && !services.includes(only)) ? '' : button(only === 'sonarr' ? 'Add series' : only === 'radarr' ? 'Add movie' : 'Add title', 'arr-add-open', '', 'primary', 'plus')
+    .replace('data-action', `data-service="${only}"${services.some(service => connected[service] && (!only || service === only)) ? '' : ' disabled'} data-action`);
+  return pageHeading('Series & movies', 'Everything Sonarr and Radarr are watching for.', add + button('Wanted', 'go-wanted', '', '', 'wanted')) + banner(['sonarr', 'radarr']) +
     `<div class="filter-bar">${tabs()}<p>${items ? `${items.length} titles · ${items.filter(item => item.monitored).length} monitored` : ''}</p></div>` +
-    (!items ? loading('titles') : items.length ? `<div class="poster-grid full-grid">${items.map(item => `<button class="poster-card arr-card${item.monitored ? '' : ' is-unmonitored'}" data-action="arr-title" data-service="${item.service}" data-id="${item.id}" aria-label="Manage ${esc(item.title)}"><div class="poster-wrap">${picture(item)}${profileName(item) ? `<span class="quality-label">${esc(profileName(item))}</span>` : ''}<span class="available-label${item.files < item.total ? ' is-missing' : ''}"><span class="status-dot"></span>${fileSummary(item)}</span></div><h3>${esc(item.title)}</h3><p><span>${item.year} <span>·</span> ${item.service === 'sonarr' ? 'TV Series' : 'Movie'}</span><span class="monitor-state${item.monitored ? ' is-on' : ''}" title="${item.monitored ? 'Monitored' : 'Unmonitored'}">${icon('bookmark')}</span></p></button>`).join('')}</div>` : '<div class="empty">Nothing here yet. Titles you add in Sonarr or Radarr show up here.</div>');
+    (!items ? loading('titles') : items.length ? `<div class="poster-grid full-grid">${items.map(item => `<button class="poster-card arr-card${item.monitored ? '' : ' is-unmonitored'}" data-action="arr-title" data-service="${item.service}" data-id="${item.id}" aria-label="Manage ${esc(item.title)}"><div class="poster-wrap">${picture(item)}${profileName(item) ? `<span class="quality-label">${esc(profileName(item))}</span>` : ''}<span class="available-label${item.files < item.total ? ' is-missing' : ''}"><span class="status-dot"></span>${fileSummary(item)}</span></div><h3>${esc(item.title)}</h3><p><span>${item.year} <span>·</span> ${item.service === 'sonarr' ? 'TV Series' : 'Movie'}</span><span class="monitor-state${item.monitored ? ' is-on' : ''}" title="${item.monitored ? 'Monitored' : 'Unmonitored'}">${icon('bookmark')}</span></p></button>`).join('')}</div>` : '<div class="empty">Add a movie or series to start your collection.</div>');
+}
+
+let addingTitle;
+// service is '' from the All tab: the modal then offers a Series/Movies toggle.
+function showAddTitle(service, term = '', toggle = !service) {
+  const choices = arrs();
+  service ||= choices.find(id => connected[id]) ?? choices[0];
+  if (!connected[service]) return toast(`${serviceName(service)} is offline.`);
+  addingTitle = null;
+  const toggleHtml = toggle && choices.length > 1 ? `<div class="section-tabs arr-add-kind" aria-label="Media type">${choices.map(id => `<button type="button" class="${id === service ? 'selected' : ''}" data-action="arr-add-kind" data-service="${id}" aria-pressed="${id === service}"${connected[id] ? '' : ' disabled'}>${id === 'sonarr' ? 'Series' : 'Movies'}</button>`).join('')}</div>` : '';
+  openModal(`<h2 id="modal-title">Add ${service === 'sonarr' ? 'series' : 'movie'} to ${serviceName(service)}</h2><p class="form-note">Add directly, without a Seerr request. Discover and Seerr requests are still available.</p>${toggleHtml}
+    <form id="arr-lookup-form" data-service="${service}" data-toggle="${toggle}"><label class="form-field">Search by title<input name="term" required maxlength="150" autocomplete="off" value="${esc(term)}" placeholder="${service === 'sonarr' ? 'Series title or tvdb:ID' : 'Movie title or tmdb:ID'}"></label><div class="modal-actions"><button type="submit" class="button primary">${icon('search')}Search</button></div></form><div class="arr-add-results"></div>`);
+  const form = $('#arr-lookup-form');
+  form.elements.term.focus();
+  if (term) lookupTitles(form);
+}
+
+async function lookupTitles(form) {
+  const service = form.dataset.service, submit = form.querySelector('[type=submit]'), term = form.elements.term.value.trim();
+  if (submit.disabled) return;
+  if (!term) return toast('Enter a title to search for.');
+  submit.disabled = true;
+  submit.setAttribute('aria-busy', 'true');
+  const results = $('#modal .arr-add-results');
+  results.innerHTML = loader(`Searching ${serviceName(service)}`);
+  try {
+    const client = arrClient(service), [items, profiles, folders, tags, existing] = await Promise.all([client.lookup(term), client.profiles(), client.rootFolders(), client.tags(), client.titles()]);
+    if (!form.isConnected) return;
+    const key = service === 'sonarr' ? 'tvdbId' : 'tmdbId';
+    items.forEach(t => { t.id = existing.find(e => e.raw[key] > 0 && e.raw[key] === t.raw[key])?.id ?? t.id; });
+    addingTitle = { service, items, profiles, folders, tags, term, toggle: form.dataset.toggle === 'true' };
+    if (!profiles.length || !folders.length) {
+      results.innerHTML = `<div class="empty" role="alert">Create a quality profile and an accessible root folder in ${serviceName(service)} before adding titles.</div>`;
+    } else {
+      results.innerHTML = items.length ? `<div class="service-list">${items.map((t, index) => `<button type="button" class="row service-row" data-action="arr-add-select" data-index="${index}"${t.id > 0 ? ' disabled' : ''}>${picture(t, 'upcoming-poster')}<span><b>${esc(t.title)}</b><span class="meta">${esc(t.year)}${t.id > 0 ? ` · Already in ${serviceName(service)}` : ''}</span></span>${icon(t.id > 0 ? 'check' : 'plus')}</button>`).join('')}</div>` : '<div class="empty">No titles found. Try another search.</div>';
+    }
+  } catch (error) {
+    if (form.isConnected) results.innerHTML = `<div class="empty" role="alert">${esc(error.message)}</div>`;
+  } finally {
+    submit.disabled = false;
+    submit.removeAttribute('aria-busy');
+  }
+}
+
+function selectAddTitle(index) {
+  const { service, items, profiles, folders, tags, term, toggle } = addingTitle, t = items[index];
+  if (!t || t.id > 0) return;
+  addingTitle.selected = t;
+  const sonarr = service === 'sonarr', anime = sonarr && isAnime(t);
+  // Anime series default to Sonarr's anime type plus any profile/tag named "anime".
+  const profile = (anime && profiles.find(p => /anime/i.test(p.name))) || profiles[0];
+  const selectedTags = new Set(anime ? tags.filter(tag => /^anime$/i.test(tag.label)).map(tag => tag.id) : []);
+  $('#modal .modal-body').innerHTML = `<div class="request-head">${picture(t, 'request-modal-poster', false)}<div><span class="eyebrow">ADD TO ${serviceName(service).toUpperCase()}</span><h2 id="modal-title">${esc(t.title)}</h2><p>${esc(t.year)}${anime ? ' · Anime' : ''}</p></div></div>${t.overview ? `<p class="arr-overview">${esc(t.overview)}</p>` : ''}
+    <form id="arr-add-form"><div class="form-grid"><label class="form-field">Monitor<select name="monitor">${MONITOR[service].map(([value, name]) => `<option value="${value}">${name}</option>`).join('')}</select></label><label class="form-field">Quality profile<select name="profile" required>${profiles.map(p => `<option value="${p.id}"${p === profile ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label><label class="form-field">Root folder<select name="folder" required>${folders.map(f => `<option value="${esc(f.path)}">${esc(f.path)}</option>`).join('')}</select></label>
+    ${sonarr ? `<label class="form-field">Series type<select name="seriesType">${[['standard', 'Standard'], ['daily', 'Daily'], ['anime', 'Anime']].map(([value, name]) => `<option value="${value}"${value === (anime ? 'anime' : 'standard') ? ' selected' : ''}>${name}</option>`).join('')}</select></label>` : ''}</div>
+    ${tags.length ? `<fieldset class="tag-picker"><legend>Tags</legend>${tags.map(tag => `<label><input type="checkbox" name="tag" value="${tag.id}"${selectedTags.has(tag.id) ? ' checked' : ''}>${icon('tag')}${esc(tag.label)}</label>`).join('')}</fieldset>` : ''}
+    <div class="switch-list"><label class="switch-row"><input type="checkbox" name="search" class="switch"> Search for ${sonarr ? 'missing episodes' : 'the movie'} after adding</label></div>
+    <p class="form-note">${sonarr ? 'Episodes are stored in season folders.' : 'Minimum availability: Released.'} No download search starts unless you enable it.</p>
+    <div class="modal-actions"><button type="submit" class="button primary">${icon('plus')}Add to ${serviceName(service)}</button><button type="button" class="button" data-action="arr-add-back">${icon('arrow')}Back to search</button></div></form>`;
+  addingTitle.back = () => showAddTitle(service, term, toggle);
+  $('#arr-add-form [name=monitor]').focus();
 }
 
 function titleModal() {
@@ -771,6 +835,10 @@ document.addEventListener('click', event => {
   if (!target?.dataset.action) return;
   const { action, id } = target.dataset;
   if (action === 'close') return modal.close();
+  if (action === 'arr-add-open') return showAddTitle(target.dataset.service);
+  if (action === 'arr-add-kind') return showAddTitle(target.dataset.service, $('#arr-lookup-form [name=term]')?.value.trim() ?? '', true);
+  if (action === 'arr-add-back') return addingTitle?.back();
+  if (action === 'arr-add-select') return selectAddTitle(Number(target.dataset.index));
   if (action.startsWith('playback-')) {
     const session = [...state.sessions, ...data.devices ?? []].find(item => item.id === id);
     if (!session) return toast('This playback session has ended.');
@@ -915,6 +983,25 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('submit', event => {
+  if (event.target.id === 'arr-lookup-form') {
+    event.preventDefault();
+    lookupTitles(event.target);
+    return;
+  }
+  if (event.target.id === 'arr-add-form') {
+    event.preventDefault();
+    const form = event.target, submit = form.querySelector('[type=submit]'), { elements } = form;
+    if (submit.disabled) return;
+    const { service, selected, profiles, folders } = addingTitle;
+    const profileId = Number(elements.profile.value), rootFolder = elements.folder.value;
+    if (!profiles.some(p => p.id === profileId) || !folders.some(f => f.path === rootFolder)) return toast('Choose a quality profile and root folder.');
+    const options = { profileId, rootFolder, monitor: elements.monitor.value, tags: [...form.querySelectorAll('[name=tag]:checked')].map(input => Number(input.value)), search: elements.search.checked, seriesType: elements.seriesType?.value };
+    submit.disabled = true;
+    submit.setAttribute('aria-busy', 'true');
+    serviceDo(service, async () => { await arrClient(service).add(selected, options); if (form.isConnected) modal.close(); }, `Added ${selected.title} to ${serviceName(service)}`)
+      .finally(() => { submit.disabled = false; submit.removeAttribute('aria-busy'); });
+    return;
+  }
   if (event.target.matches('.service-form')) {
     event.preventDefault();
     const form = event.target, id = form.dataset.service, submit = form.querySelector('[type=submit]');
@@ -1003,6 +1090,12 @@ document.addEventListener('submit', event => {
   }).catch(error => toast(error.message));
 });
 document.addEventListener('change', event => {
+  if (event.target.name === 'monitor' && event.target.closest('#arr-add-form')) {
+    const search = event.target.form.elements.search;
+    search.disabled = event.target.value === 'none';
+    if (search.disabled) search.checked = false;
+    return;
+  }
   if (event.target.id === 'live-banners') {
     localStorage.banners = event.target.checked ? 'show' : 'hide';
     return toast(event.target.checked ? 'Connection banners shown' : 'Connection banners hidden');
